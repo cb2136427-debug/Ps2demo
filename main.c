@@ -28,7 +28,7 @@ extern unsigned int size_audsrv_irx;
 #define RATE 22050
 
 typedef struct { float x, y, z; } V3;
-typedef struct { V3 p, v; int ground; float yaw, walk, swing; } Player;
+typedef struct { V3 p, v; int ground; float yaw, walk, swing, amp; } Player;
 
 static GSGLOBAL *gs;
 static char padBuf[256] __attribute__((aligned(64)));
@@ -40,6 +40,10 @@ static GSTEXTURE skin;
 static unsigned int skinMem[128 * 128] __attribute__((aligned(128)));
 static struct { V3 p; float t; } mark[32];
 static int nmark;
+enum { CAM_3P, CAM_1P, CAM_FREE };   /* Select cicla entre estos modos */
+static int camMode;
+static V3 fcam;
+static int firing;
 
 /* ---------- sonido: se sintetiza al arrancar ---------- */
 static short sShot[RATE * 7 / 10], sPump[RATE / 4], sStep[RATE / 12], sJump[RATE / 6];
@@ -232,13 +236,19 @@ static void physics(void)
     if (pl.p.y < -40) reset();
 
     speed = sqrtf(pl.v.x * pl.v.x + pl.v.z * pl.v.z);
-    if (pl.ground && speed > 0.5f) {
-        step = (int)(pl.walk / 3.1416f);
-        pl.walk += speed * 1.8f * DT;
-        if ((int)(pl.walk / 3.1416f) != step) PLAY(2, sStep);
-        pl.swing = sinf(pl.walk) * 0.6f;
-    } else
-        pl.swing *= 0.85f;
+    {
+        float amp = speed / 4.5f, tgt;
+        if (amp > 1.0f) amp = 1.0f;
+        if (pl.ground && speed > 0.3f) {
+            step = (int)(pl.walk / 3.1416f);
+            pl.walk += speed * 1.8f * DT;
+            if ((int)(pl.walk / 3.1416f) != step) PLAY(2, sStep);
+        } else
+            amp = 0.0f;
+        pl.amp += (amp - pl.amp) * fminf(1.0f, 8.0f * DT);
+        tgt = pl.ground ? sinf(pl.walk) * 0.55f * pl.amp : -0.25f;
+        pl.swing += (tgt - pl.swing) * fminf(1.0f, 14.0f * DT);
+    }
 
     if (cool > 0) {
         float before = cool;
@@ -251,6 +261,18 @@ static void physics(void)
         if (mark[step].t > 0) mark[step].t -= DT;
 }
 
+/* el cuerpo gira hacia donde camina; al apuntar o en 1a persona sigue a la camara */
+static void bodyTurn(void)
+{
+    float tgt = pl.yaw, d, spd = sqrtf(pl.v.x * pl.v.x + pl.v.z * pl.v.z);
+    if (camMode == CAM_1P || firing || cool > 0) tgt = cyaw;
+    else if (spd > 0.5f) tgt = atan2f(pl.v.x, pl.v.z);
+    d = tgt - pl.yaw;
+    while (d > 3.1416f) d -= 6.2832f;
+    while (d < -3.1416f) d += 6.2832f;
+    pl.yaw += d * fminf(1.0f, 10.0f * DT);
+}
+
 static void shoot(void)
 {
     int i;
@@ -260,9 +282,7 @@ static void shoot(void)
     for (i = 0; i < 8; i++) {             /* perdigones contra el piso */
         float yaw = cyaw + noise() * 0.05f;
         float dy = -spi + noise() * 0.05f;
-        V3 o = { pl.p.x - sinf(cyaw) * 4.5f * cpi + cosf(cyaw) * 0.8f,
-                 pl.p.y + 1.6f + spi * 4.5f,
-                 pl.p.z - cosf(cyaw) * 4.5f * cpi - sinf(cyaw) * 0.8f };
+        V3 o = cam;                  /* sale de la camara: el disparo va a la mira */
         float t;
         if (dy >= -0.01f || o.y <= 0) continue;
         t = o.y / -dy;
@@ -287,20 +307,37 @@ static V3 local(V3 o)                     /* modelo -> mundo */
 static void drawPlayer(void)
 {
     int i, k;
+    float bob = 0.03f * pl.amp * fabsf(sinf(pl.walk));   /* el torso rebota al caminar */
     for (i = 0; i < NTRIS; i++) {
         const Tri *t = &model[i];
-        float px[3], py[3], a = 0, sa, ca, l;
+        float px[3], py[3], a = 0, sa, ca, l, kn = 0;
         int pz[3], sh;
-        if (t->part == 1) a = pl.swing;
-        if (t->part == 2) a = -pl.swing;
+        if (t->part == 1) { a = pl.swing;  kn = 0.9f * pl.amp * fmaxf(0.0f, -cosf(pl.walk)); }
+        if (t->part == 2) { a = -pl.swing; kn = 0.9f * pl.amp * fmaxf(0.0f,  cosf(pl.walk)); }
         sa = sinf(a); ca = cosf(a);
         for (k = 0; k < 3; k++) {
             V3 o = { t->p[k][0], t->p[k][1], t->p[k][2] }, v;
+            if (kn > 0 && (t->part == 1 || t->part == 2)) {   /* rodilla: la pantorrilla se dobla */
+                float w = (0.60f - o.y) / 0.12f, kk, ks, kc, y, z;
+                if (w > 0) {
+                    kk = fminf(w, 1.0f) * kn; ks = sinf(kk); kc = cosf(kk);
+                    y = o.y - 0.54f; z = o.z;
+                    o.y = 0.54f + y * kc - z * ks;
+                    o.z = y * ks + z * kc;
+                }
+            }
             if (a != 0) {                 /* piernas giran en la cadera */
                 float y = o.y - 0.95f, z = o.z;
                 o.y = 0.95f + y * ca - z * sa;
                 o.z = y * sa + z * ca;
             }
+            if (t->part == 3 && pl.amp > 0) {   /* brazos: balanceo opuesto a la pierna */
+                float aa = (o.x < 0 ? -1.0f : 1.0f) * 0.3f * pl.amp * sinf(pl.walk);
+                float sa2 = sinf(aa), ca2 = cosf(aa), y = o.y - 1.43f, z = o.z;
+                o.y = 1.43f + y * ca2 - z * sa2;
+                o.z = y * sa2 + z * ca2;
+            }
+            if (t->part == 0 || t->part >= 3) o.y += bob;
             if (t->part >= 3) { o.z -= recoil * 0.12f; o.y += recoil * 0.05f; }
             if (t->part == 5 && cool > 0.25f && cool < 0.55f)
                 o.z -= 0.12f * sinf((cool - 0.25f) / 0.3f * 3.1416f);
@@ -356,10 +393,11 @@ static void input(void)
     static int analog = 0;
     struct padButtonStatus st;
     Player *p = &pl;
-    float mx = 0, mz = 0;
+    float mx = 0, mz = 0, up = 0;
     u16 now, hit;
     int state = padGetState(0, 0);
 
+    firing = 0;
     if (state != PAD_STATE_STABLE && state != PAD_STATE_FINDCTP1) return;
     if (!analog) {
         padSetMainMode(0, 0, PAD_MMODE_DUALSHOCK, PAD_MMODE_LOCK);
@@ -371,10 +409,14 @@ static void input(void)
     hit = now & ~old;
     old = now;
 
+    if (hit & PAD_SELECT) {               /* Select: 3a persona -> 1a persona -> camara libre */
+        camMode = (camMode + 1) % 3;
+        fcam = cam;
+    }
     if ((st.mode >> 4) == 7 || (st.mode >> 4) == 5) {
         mx = axis(st.ljoy_h);
         mz = -axis(st.ljoy_v);
-        cyaw   += axis(st.rjoy_h) * 2.5f * DT;
+        cyaw   += axis(st.rjoy_h) * 2.5f * DT;   /* orbita tipo GTA SA */
         cpitch += axis(st.rjoy_v) * 1.5f * DT;
     }
     if (now & PAD_LEFT)  mx = -1;
@@ -383,18 +425,28 @@ static void input(void)
     if (now & PAD_DOWN)  mz = -1;
     if (now & PAD_L1) cyaw -= 2.0f * DT;
     if (now & PAD_R1) cyaw += 2.0f * DT;
-    if (cpitch < -0.15f) cpitch = -0.15f;
-    if (cpitch > 0.9f)  cpitch = 0.9f;
+    {   /* en 1a persona se puede mirar casi hacia arriba */
+        float lo = camMode == CAM_1P ? -1.2f : -0.25f;
+        if (cpitch < lo) cpitch = lo;
+        if (cpitch > 1.35f) cpitch = 1.35f;
+    }
 
-    {   /* movimiento relativo a la camara */
+    if (camMode == CAM_FREE) {            /* camara libre: el personaje queda quieto */
+        float s = sinf(cyaw), c = cosf(cyaw), v = 12.0f * DT;
+        up = ((now & PAD_R2) ? 1.0f : 0.0f) - ((now & PAD_L2) ? 1.0f : 0.0f);
+        fcam.x += (mx * c + mz * s) * v;
+        fcam.z += (mz * c - mx * s) * v;
+        fcam.y += up * 8.0f * DT;
+        p->v.x *= 0.8f; p->v.z *= 0.8f;
+    } else {                              /* movimiento relativo a la camara */
         float s = sinf(cyaw), c = cosf(cyaw);
         float tx = (mx * c + mz * s) * 5.0f, tz = (mz * c - mx * s) * 5.0f;
         float k = p->ground ? 0.2f : 0.03f;
         p->v.x += (tx - p->v.x) * k;
         p->v.z += (tz - p->v.z) * k;
-        p->yaw = cyaw;
         if ((hit & PAD_CROSS) && p->ground) { p->v.y = 7.0f; PLAY(3, sJump); }
-        if ((now & (PAD_R2 | PAD_SQUARE)) && cool <= 0) shoot();
+        firing = (now & (PAD_R2 | PAD_SQUARE)) != 0;
+        if (firing && cool <= 0) shoot();
     }
     if (hit & PAD_TRIANGLE) reset();
 }
@@ -467,17 +519,24 @@ int main(void)
     while (1) {
         input();
         physics();
+        bodyTurn();
 
         sy_ = sinf(cyaw);   cy_ = cosf(cyaw);
         sp_ = sinf(cpitch); cp_ = cosf(cpitch);
-        cam.x = pl.p.x - sy_ * cp_ * 4.5f + cy_ * 0.8f;
-        cam.y = pl.p.y + 1.6f + sp_ * 4.5f;
-        cam.z = pl.p.z - cy_ * cp_ * 4.5f - sy_ * 0.8f;
+        if (camMode == CAM_FREE) {
+            cam = fcam;
+        } else if (camMode == CAM_1P) {     /* ojos del personaje */
+            cam.x = pl.p.x; cam.y = pl.p.y + 1.6f; cam.z = pl.p.z;
+        } else {                            /* 3a persona, orbita alrededor del personaje */
+            cam.x = pl.p.x - sy_ * cp_ * 4.5f + cy_ * 0.8f;
+            cam.y = pl.p.y + 1.6f + sp_ * 4.5f;
+            cam.z = pl.p.z - cy_ * cp_ * 4.5f - sy_ * 0.8f;
+        }
         audioMix();
 
         gsKit_clear(gs, rgb(90, 160, 230));
         drawFloor();
-        drawPlayer();
+        if (camMode != CAM_1P) drawPlayer();
         effects();
         {   /* mira */
             gsKit_prim_sprite(gs, 317, 223, 323, 225, 0xFFFFFF, rgb(255, 255, 255));
