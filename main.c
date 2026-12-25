@@ -3,10 +3,18 @@
 #include <sifrpc.h>
 #include <loadfile.h>
 #include <libpad.h>
+#include <audsrv.h>
+#include <sbv_patches.h>
+#include <iopheap.h>
+#include <stdlib.h>
 #include <gsKit.h>
 #include <dmaKit.h>
 #include <math.h>
 #include <time.h>
+#include "model.h"
+
+extern unsigned char audsrv_irx[];
+extern unsigned int size_audsrv_irx;
 
 #define SW 640.0f
 #define SH 448.0f
@@ -16,18 +24,94 @@
 #define HALF 100.0f             /* piso de 200x200 */
 #define TILE 5.0f
 #define VIEW 80.0f              /* distancia de dibujo de baldosas */
-#define MAXB 32
 #define DT (1.0f / 60.0f)
+#define RATE 22050
 
 typedef struct { float x, y, z; } V3;
-typedef struct { V3 p, v; float h; int r, g, b, ground; } Body;
+typedef struct { V3 p, v; int ground; float yaw, walk, swing; } Player;
 
 static GSGLOBAL *gs;
 static char padBuf[256] __attribute__((aligned(64)));
-static Body body[MAXB];          /* body[0] = jugador */
-static int nbody, nextBox = 1;
+static Player pl;
 static V3 cam;
-static float cyaw = 0.0f, cpitch = 0.35f, sy_, cy_, sp_, cp_;
+static float cyaw, cpitch = 0.15f, sy_, cy_, sp_, cp_;
+static float cool, recoil, flash;
+static GSTEXTURE skin;
+static unsigned int skinMem[128 * 128] __attribute__((aligned(128)));
+static struct { V3 p; float t; } mark[32];
+static int nmark;
+
+/* ---------- sonido: se sintetiza al arrancar ---------- */
+static short sShot[RATE * 7 / 10], sPump[RATE / 4], sStep[RATE / 12], sJump[RATE / 6];
+typedef struct { const short *d; int len, pos; } Voice;
+static Voice voice[4];
+static int audioOk;
+
+static void play(int ch, const short *d, int len)
+{
+    voice[ch].d = d; voice[ch].len = len; voice[ch].pos = 0;
+}
+#define PLAY(ch, s) play(ch, s, sizeof(s) / 2)
+
+static float noise(void) { return (rand() % 2001 - 1000) / 1000.0f; }
+
+static void makeSounds(void)
+{
+    int i, n;
+    float lp = 0, t;
+    for (i = 0, n = sizeof(sShot) / 2; i < n; i++) {
+        t = (float)i / RATE;
+        lp += (noise() - lp) * 0.35f;
+        sShot[i] = (short)(15000 * (lp * expf(-t * 9) + noise() * 0.6f * expf(-t * 40)
+                   + 0.8f * sinf(6.283f * 60 * t) * expf(-t * 12)) * 0.8f);
+    }
+    for (i = 0, n = sizeof(sPump) / 2; i < n; i++) {   /* dos clics */
+        t = (float)i / RATE;
+        float e = expf(-t * 70) + (t > 0.13f ? expf(-(t - 0.13f) * 70) : 0);
+        sPump[i] = (short)(9000 * noise() * e);
+    }
+    for (i = 0, n = sizeof(sStep) / 2, lp = 0; i < n; i++) {
+        lp += (noise() - lp) * 0.08f;
+        sStep[i] = (short)(14000 * lp * expf(-(float)i / RATE * 45));
+    }
+    for (i = 0, n = sizeof(sJump) / 2; i < n; i++) {
+        t = (float)i / RATE;
+        sJump[i] = (short)(6000 * sinf(6.283f * (160 + 500 * t) * t) * (1 - (float)i / n));
+    }
+}
+
+static void audioInit(void)
+{
+    struct audsrv_fmt_t fmt;
+    int ret = 0;
+    SifInitIopHeap();
+    SifLoadFileInit();
+    sbv_patch_enable_lmb();
+    SifLoadModule("rom0:LIBSD", 0, NULL);
+    SifExecModuleBuffer(audsrv_irx, size_audsrv_irx, 0, NULL, &ret);
+    if (audsrv_init() != 0) return;
+    fmt.freq = RATE; fmt.bits = 16; fmt.channels = 1;
+    audsrv_set_format(&fmt);
+    audsrv_set_volume(MAX_VOLUME);
+    audioOk = 1;
+}
+
+static void audioMix(void)
+{
+    static short out[512];
+    int i, c;
+    if (!audioOk) return;
+    while (audsrv_queued() < 3072 && audsrv_available() >= (int)sizeof(out)) {
+        for (i = 0; i < 512; i++) {
+            int m = 0;
+            for (c = 0; c < 4; c++)
+                if (voice[c].d && voice[c].pos < voice[c].len)
+                    m += voice[c].d[voice[c].pos++];
+            out[i] = m > 32767 ? 32767 : m < -32768 ? -32768 : m;
+        }
+        audsrv_play_audio((char *)out, sizeof(out));
+    }
+}
 
 /* ---------- 3D ---------- */
 static V3 toView(V3 w)
@@ -123,77 +207,140 @@ static void drawFloor(void)
     }
 }
 
-/* ---------- fisica ---------- */
-static void setBody(int i, float x, float y, float z, float h, int r, int g, int b)
-{
-    Body n = { {x, y, z}, {0, 0, 0}, h, r, g, b, 0 };
-    body[i] = n;
-}
-
+/* ---------- jugador ---------- */
 static void reset(void)
 {
-    int i;
-    setBody(0, 0, 3, 0, 1.0f, 230, 60, 50);
-    for (i = 1; i < 16; i++)
-        setBody(i, ((i % 5) - 2) * 3.0f, 4 + i * 2.0f, 12 + (i / 5) * 3.0f,
-                1.0f, 80 + i * 37 % 170, 80 + i * 71 % 170, 220);
-    nbody = 16;
-    nextBox = 1;
-}
-
-static void collide(Body *a, Body *b)
-{
-    float s = a->h + b->h;
-    float dx = b->p.x - a->p.x, dy = b->p.y - a->p.y, dz = b->p.z - a->p.z;
-    float ox = s - fabsf(dx), oy = s - fabsf(dy), oz = s - fabsf(dz);
-    float *pa, *pb, *va, *vb, o, d, rel;
-
-    if (ox <= 0 || oy <= 0 || oz <= 0) return;
-    if (oy <= ox && oy <= oz) {
-        o = oy; d = dy; pa = &a->p.y; pb = &b->p.y; va = &a->v.y; vb = &b->v.y;
-        if (d > 0) b->ground = 1; else a->ground = 1;
-    } else if (ox <= oz) {
-        o = ox; d = dx; pa = &a->p.x; pb = &b->p.x; va = &a->v.x; vb = &b->v.x;
-    } else {
-        o = oz; d = dz; pa = &a->p.z; pb = &b->p.z; va = &a->v.z; vb = &b->v.z;
-    }
-    d = d < 0 ? -1.0f : 1.0f;
-    *pa -= d * o * 0.5f;
-    *pb += d * o * 0.5f;
-    rel = (*vb - *va) * d;
-    if (rel < 0) {                       /* choque con poco rebote */
-        float imp = -rel * 0.6f;
-        *va -= d * imp;
-        *vb += d * imp;
-    }
+    Player n = { {0, 0, 0}, {0, 0, 0}, 1, 0, 0, 0 };
+    pl = n;
+    nmark = 0;
 }
 
 static void physics(void)
 {
-    int i, j, it;
-    for (i = 0; i < nbody; i++) {
-        Body *b = &body[i];
-        float oldBottom = b->p.y - b->h;
-        b->ground = 0;
-        b->v.y -= 25.0f * DT;
-        b->p.x += b->v.x * DT;
-        b->p.y += b->v.y * DT;
-        b->p.z += b->v.z * DT;
-        if (fabsf(b->p.x) < HALF + b->h && fabsf(b->p.z) < HALF + b->h &&
-            b->p.y - b->h < 0 && oldBottom >= -0.5f) {
-            b->p.y = b->h;
-            b->v.y = b->v.y < -3.0f ? -b->v.y * 0.35f : 0;
-            b->v.x *= 0.96f;
-            b->v.z *= 0.96f;
-            b->ground = 1;
-        }
-        if (b->p.y < -60)                /* se cayo: reaparece */
-            setBody(i, 0, 20, 0, b->h, b->r, b->g, b->b);
+    float old = pl.p.y, speed;
+    int step;
+    pl.v.y -= 20.0f * DT;
+    pl.p.x += pl.v.x * DT;
+    pl.p.y += pl.v.y * DT;
+    pl.p.z += pl.v.z * DT;
+    pl.ground = 0;
+    if (fabsf(pl.p.x) < HALF && fabsf(pl.p.z) < HALF && pl.p.y <= 0 && old >= -0.3f) {
+        pl.p.y = 0;
+        pl.v.y = 0;
+        pl.ground = 1;
     }
-    for (it = 0; it < 3; it++)
-        for (i = 0; i < nbody; i++)
-            for (j = i + 1; j < nbody; j++)
-                collide(&body[i], &body[j]);
+    if (pl.p.y < -40) reset();
+
+    speed = sqrtf(pl.v.x * pl.v.x + pl.v.z * pl.v.z);
+    if (pl.ground && speed > 0.5f) {
+        step = (int)(pl.walk / 3.1416f);
+        pl.walk += speed * 1.8f * DT;
+        if ((int)(pl.walk / 3.1416f) != step) PLAY(2, sStep);
+        pl.swing = sinf(pl.walk) * 0.6f;
+    } else
+        pl.swing *= 0.85f;
+
+    if (cool > 0) {
+        float before = cool;
+        cool -= DT;
+        if (before > 0.55f && cool <= 0.55f) PLAY(1, sPump);
+    }
+    recoil *= 0.88f;
+    if (flash > 0) flash -= DT;
+    for (step = 0; step < 32; step++)
+        if (mark[step].t > 0) mark[step].t -= DT;
+}
+
+static void shoot(void)
+{
+    int i;
+    float cpi = cosf(cpitch), spi = sinf(cpitch);
+    cool = 0.9f; recoil = 1.0f; flash = 0.06f;
+    PLAY(0, sShot);
+    for (i = 0; i < 8; i++) {             /* perdigones contra el piso */
+        float yaw = cyaw + noise() * 0.05f;
+        float dy = -spi + noise() * 0.05f;
+        V3 o = { pl.p.x - sinf(cyaw) * 4.5f * cpi + cosf(cyaw) * 0.8f,
+                 pl.p.y + 1.6f + spi * 4.5f,
+                 pl.p.z - cosf(cyaw) * 4.5f * cpi - sinf(cyaw) * 0.8f };
+        float t;
+        if (dy >= -0.01f || o.y <= 0) continue;
+        t = o.y / -dy;
+        mark[nmark].p.x = o.x + sinf(yaw) * cpi * t;
+        mark[nmark].p.z = o.z + cosf(yaw) * cpi * t;
+        mark[nmark].p.y = 0.02f;
+        mark[nmark].t = 5.0f;
+        if (fabsf(mark[nmark].p.x) > HALF || fabsf(mark[nmark].p.z) > HALF)
+            mark[nmark].t = 0;
+        nmark = (nmark + 1) % 32;
+    }
+}
+
+/* ---------- dibujo del personaje ---------- */
+static V3 local(V3 o)                     /* modelo -> mundo */
+{
+    float s = sinf(pl.yaw), c = cosf(pl.yaw);
+    V3 w = { pl.p.x + o.x * c + o.z * s, pl.p.y + o.y, pl.p.z - o.x * s + o.z * c };
+    return w;
+}
+
+static void drawPlayer(void)
+{
+    int i, k;
+    for (i = 0; i < NTRIS; i++) {
+        const Tri *t = &model[i];
+        float px[3], py[3], a = 0, sa, ca, l;
+        int pz[3], sh;
+        if (t->part == 1) a = pl.swing;
+        if (t->part == 2) a = -pl.swing;
+        sa = sinf(a); ca = cosf(a);
+        for (k = 0; k < 3; k++) {
+            V3 o = { t->p[k][0], t->p[k][1], t->p[k][2] }, v;
+            if (a != 0) {                 /* piernas giran en la cadera */
+                float y = o.y - 0.95f, z = o.z;
+                o.y = 0.95f + y * ca - z * sa;
+                o.z = y * sa + z * ca;
+            }
+            if (t->part >= 3) { o.z -= recoil * 0.12f; o.y += recoil * 0.05f; }
+            if (t->part == 5 && cool > 0.25f && cool < 0.55f)
+                o.z -= 0.12f * sinf((cool - 0.25f) / 0.3f * 3.1416f);
+            v = toView(local(o));
+            if (v.z < NEARZ) break;
+            l = 1.0f / v.z;
+            px[k] = SW * 0.5f + v.x * FOCAL_X * l;
+            py[k] = SH * 0.5f - v.y * FOCAL_Y * l;
+            pz[k] = (int)(NEARZ * l * 16000000.0f);
+        }
+        if (k < 3) continue;
+        l = fabsf(t->n[1] * 0.7f + (t->n[0] * cosf(pl.yaw) + t->n[2] * sinf(pl.yaw)) * 0.5f);
+        sh = 70 + (int)(l * 70);
+        if (sh > 128) sh = 128;
+        gsKit_prim_triangle_texture_3d(gs, &skin,
+            px[0], py[0], pz[0], t->uv[0][0], t->uv[0][1],
+            px[1], py[1], pz[1], t->uv[1][0], t->uv[1][1],
+            px[2], py[2], pz[2], t->uv[2][0], t->uv[2][1], rgb(sh, sh, sh));
+    }
+}
+
+static void flat(V3 p, float r, u64 col)
+{
+    V3 a = {p.x - r, p.y, p.z - r}, b = {p.x + r, p.y, p.z - r};
+    V3 c = {p.x + r, p.y, p.z + r}, d = {p.x - r, p.y, p.z + r};
+    quad3d(a, b, c, d, col);
+}
+
+static void effects(void)
+{
+    int i;
+    for (i = 0; i < 32; i++)
+        if (mark[i].t > 0) flat(mark[i].p, 0.09f, rgb(25, 20, 15));
+    if (flash > 0) {
+        V3 m = {0.16f, 1.22f, 1.08f}, f = {0.16f, 1.22f, 1.55f};
+        V3 u = {0.16f, 1.40f, 1.25f}, d = {0.16f, 1.04f, 1.25f};
+        V3 l = {0.0f, 1.22f, 1.25f}, r = {0.32f, 1.22f, 1.25f};
+        quad3d(local(m), local(u), local(f), local(d), rgb(255, 210, 60));
+        quad3d(local(m), local(l), local(f), local(r), rgb(255, 160, 30));
+    }
 }
 
 /* ---------- entrada ---------- */
@@ -208,7 +355,7 @@ static void input(void)
     static u16 old = 0;
     static int analog = 0;
     struct padButtonStatus st;
-    Body *p = &body[0];
+    Player *p = &pl;
     float mx = 0, mz = 0;
     u16 now, hit;
     int state = padGetState(0, 0);
@@ -236,25 +383,18 @@ static void input(void)
     if (now & PAD_DOWN)  mz = -1;
     if (now & PAD_L1) cyaw -= 2.0f * DT;
     if (now & PAD_R1) cyaw += 2.0f * DT;
-    if (cpitch < 0.05f) cpitch = 0.05f;
-    if (cpitch > 1.2f)  cpitch = 1.2f;
+    if (cpitch < -0.15f) cpitch = -0.15f;
+    if (cpitch > 0.9f)  cpitch = 0.9f;
 
     {   /* movimiento relativo a la camara */
         float s = sinf(cyaw), c = cosf(cyaw);
-        float tx = (mx * c + mz * s) * 15.0f, tz = (mz * c - mx * s) * 15.0f;
-        float k = p->ground ? 0.2f : 0.04f;
+        float tx = (mx * c + mz * s) * 5.0f, tz = (mz * c - mx * s) * 5.0f;
+        float k = p->ground ? 0.2f : 0.03f;
         p->v.x += (tx - p->v.x) * k;
         p->v.z += (tz - p->v.z) * k;
-        if ((hit & PAD_CROSS) && p->ground) p->v.y = 13.0f;
-        if (hit & PAD_SQUARE) {          /* lanzar caja */
-            int i = nbody < MAXB ? nbody++ : nextBox;
-            if (++nextBox >= MAXB) nextBox = 1;
-            setBody(i, p->p.x + s * 3, p->p.y + 1.5f, p->p.z + c * 3,
-                    1.0f, 240, 190, 40);
-            body[i].v.x = s * 28;
-            body[i].v.y = 8;
-            body[i].v.z = c * 28;
-        }
+        p->yaw = cyaw;
+        if ((hit & PAD_CROSS) && p->ground) { p->v.y = 7.0f; PLAY(3, sJump); }
+        if ((now & (PAD_R2 | PAD_SQUARE)) && cool <= 0) shoot();
     }
     if (hit & PAD_TRIANGLE) reset();
 }
@@ -291,6 +431,8 @@ int main(void)
     SifLoadModule("rom0:PADMAN", 0, NULL);
     padInit(0);
     padPortOpen(0, 0, padBuf);
+    makeSounds();
+    audioInit();
 
     gs = gsKit_init_global_custom(2 * 1024 * 1024, 256 * 1024);
     gs->Mode = GS_MODE_NTSC;             /* 60 Hz */
@@ -307,6 +449,16 @@ int main(void)
                 D_CTRL_STD_OFF, D_CTRL_RCYC_8, 1 << DMA_CHANNEL_GIF);
     dmaKit_chan_init(DMA_CHANNEL_GIF);
     gsKit_init_screen(gs);
+    for (i = 0; i < 128 * 128; i++)
+        skinMem[i] = skin_rgb[i*3] | (skin_rgb[i*3+1] << 8) |
+                     (skin_rgb[i*3+2] << 16) | 0x80000000u;
+    skin.Width = skin.Height = 128;
+    skin.PSM = GS_PSM_CT32;
+    skin.Filter = GS_FILTER_LINEAR;
+    skin.Mem = (void *)skinMem;
+    skin.Vram = gsKit_vram_alloc(gs, gsKit_texture_size(128, 128, GS_PSM_CT32),
+                                 GSKIT_ALLOC_USERBUFFER);
+    gsKit_texture_upload(gs, &skin);
     gsKit_mode_switch(gs, GS_ONESHOT);
 
     reset();
@@ -318,17 +470,18 @@ int main(void)
 
         sy_ = sinf(cyaw);   cy_ = cosf(cyaw);
         sp_ = sinf(cpitch); cp_ = cosf(cpitch);
-        cam.x = body[0].p.x - sy_ * cp_ * 16.0f;
-        cam.y = body[0].p.y + sp_ * 16.0f + 1.0f;
-        cam.z = body[0].p.z - cy_ * cp_ * 16.0f;
+        cam.x = pl.p.x - sy_ * cp_ * 4.5f + cy_ * 0.8f;
+        cam.y = pl.p.y + 1.6f + sp_ * 4.5f;
+        cam.z = pl.p.z - cy_ * cp_ * 4.5f - sy_ * 0.8f;
+        audioMix();
 
         gsKit_clear(gs, rgb(90, 160, 230));
         drawFloor();
-        for (i = 0; i < nbody; i++) {
-            Body *b = &body[i];
-            box(b->p.x - b->h, b->p.y - b->h, b->p.z - b->h,
-                b->p.x + b->h, b->p.y + b->h, b->p.z + b->h,
-                b->r, b->g, b->b, 1);
+        drawPlayer();
+        effects();
+        {   /* mira */
+            gsKit_prim_sprite(gs, 317, 223, 323, 225, 0xFFFFFF, rgb(255, 255, 255));
+            gsKit_prim_sprite(gs, 319, 221, 321, 227, 0xFFFFFF, rgb(255, 255, 255));
         }
         hud(fps);
 
