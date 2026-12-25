@@ -21,14 +21,16 @@ extern unsigned int size_audsrv_irx;
 #define FOCAL_X 480.0f
 #define FOCAL_Y 448.0f          /* corrige el aspecto 4:3 */
 #define NEARZ 0.5f
-#define HALF 100.0f             /* piso de 200x200 */
+#define HALF 35.0f              /* piso de 70x70 */
+#define CHUNK 2                 /* baldosas por lado de cada chunk (10x10 unidades) */
 #define TILE 5.0f
 #define VIEW 80.0f              /* distancia de dibujo de baldosas */
 #define DT (1.0f / 60.0f)
 #define RATE 22050
 
 typedef struct { float x, y, z; } V3;
-typedef struct { V3 p, v; int ground; float yaw, walk, swing, amp; } Player;
+typedef struct { V3 p, v; int ground; float yaw, walk, swing, amp;
+                 float sprint, crouch, aim, lean, fwdLean, squash, slideT; } Player;
 
 static GSGLOBAL *gs;
 static char padBuf[256] __attribute__((aligned(64)));
@@ -44,6 +46,7 @@ enum { CAM_3P, CAM_1P, CAM_FREE };   /* Select cicla entre estos modos */
 static int camMode;
 static V3 fcam;
 static int firing;
+static int aimWant;
 
 /* ---------- sonido: se sintetiza al arrancar ---------- */
 static short sShot[RATE * 7 / 10], sPump[RATE / 4], sStep[RATE / 12], sJump[RATE / 6];
@@ -192,21 +195,51 @@ static void box(float x0, float y0, float z0, float x1, float y1, float z1,
     if (cam.x > x1) quad3d(B, C, G, F, rgb(r/2, g/2, b/2));
 }
 
+/* un chunk entero queda fuera si sus 4 esquinas estan fuera del mismo plano del frustum */
+static int chunkVisible(float x0, float z0, float sz)
+{
+    V3 c[4], v[4];
+    int i, k;
+    c[0].x = x0;      c[0].y = 0; c[0].z = z0;
+    c[1].x = x0 + sz; c[1].y = 0; c[1].z = z0;
+    c[2].x = x0 + sz; c[2].y = 0; c[2].z = z0 + sz;
+    c[3].x = x0;      c[3].y = 0; c[3].z = z0 + sz;
+    for (k = 0; k < 4; k++) v[k] = toView(c[k]);
+    for (i = 0; i < 5; i++) {
+        int allOut = 1;
+        for (k = 0; k < 4; k++)
+            if (planeDist(v[k], i) >= 0) { allOut = 0; break; }
+        if (allOut) return 0;
+    }
+    return 1;
+}
+
 static void drawFloor(void)
 {
-    int i, j, n = (int)(2 * HALF / TILE);
+    int i, j, ci, cj;
+    int n = (int)(2 * HALF / TILE);          /* baldosas por lado: 14 */
+    int nc = n / CHUNK;                      /* chunks por lado: 7 */
+    float cw = CHUNK * TILE;
     box(-HALF, -4, -HALF, HALF, 0, HALF, 110, 80, 45, 0);   /* costados */
     if (cam.y <= 0) return;
-    for (i = 0; i < n; i++) {
-        float x = -HALF + i * TILE;
-        if (fabsf(x + TILE * 0.5f - cam.x) > VIEW) continue;
-        for (j = 0; j < n; j++) {
-            float z = -HALF + j * TILE;
-            float dz = z + TILE * 0.5f - cam.z, dx = x + TILE * 0.5f - cam.x;
-            V3 a = {x, 0, z}, b = {x + TILE, 0, z};
-            V3 c = {x + TILE, 0, z + TILE}, d = {x, 0, z + TILE};
-            if (dx * dx + dz * dz > VIEW * VIEW) continue;
-            quad3d(a, b, c, d, ((i + j) & 1) ? rgb(40, 170, 60) : rgb(25, 120, 45));
+    for (ci = 0; ci < nc; ci++) {
+        float x0 = -HALF + ci * cw;
+        if (fabsf(x0 + cw * 0.5f - cam.x) > VIEW + cw) continue;
+        for (cj = 0; cj < nc; cj++) {
+            float z0 = -HALF + cj * cw;
+            if (fabsf(z0 + cw * 0.5f - cam.z) > VIEW + cw) continue;
+            if (!chunkVisible(x0, z0, cw)) continue;
+            for (i = ci * CHUNK; i < ci * CHUNK + CHUNK; i++) {
+                float x = -HALF + i * TILE;
+                for (j = cj * CHUNK; j < cj * CHUNK + CHUNK; j++) {
+                    float z = -HALF + j * TILE;
+                    float dz = z + TILE * 0.5f - cam.z, dx = x + TILE * 0.5f - cam.x;
+                    V3 a = {x, 0, z}, b = {x + TILE, 0, z};
+                    V3 c = {x + TILE, 0, z + TILE}, d = {x, 0, z + TILE};
+                    if (dx * dx + dz * dz > VIEW * VIEW) continue;
+                    quad3d(a, b, c, d, ((i + j) & 1) ? rgb(40, 170, 60) : rgb(25, 120, 45));
+                }
+            }
         }
     }
 }
@@ -221,8 +254,8 @@ static void reset(void)
 
 static void physics(void)
 {
-    float old = pl.p.y, speed;
-    int step;
+    float old = pl.p.y, speed, vyPrev = pl.v.y;
+    int step, wasGround = pl.ground;
     pl.v.y -= 20.0f * DT;
     pl.p.x += pl.v.x * DT;
     pl.p.y += pl.v.y * DT;
@@ -233,6 +266,8 @@ static void physics(void)
         pl.v.y = 0;
         pl.ground = 1;
     }
+    if (!wasGround && pl.ground && vyPrev < -3.0f) pl.squash = -0.10f;  /* aterrizaje */
+    pl.squash += (0.0f - pl.squash) * fminf(1.0f, 10.0f * DT);
     if (pl.p.y < -40) reset();
 
     speed = sqrtf(pl.v.x * pl.v.x + pl.v.z * pl.v.z);
@@ -249,6 +284,15 @@ static void physics(void)
         tgt = pl.ground ? sinf(pl.walk) * 0.55f * pl.amp : -0.25f;
         pl.swing += (tgt - pl.swing) * fminf(1.0f, 14.0f * DT);
     }
+    {   /* se apoya hacia el lado al girar, se inclina al correr, apunta suave */
+        float cy = cosf(pl.yaw), sy2 = sinf(pl.yaw), side = (pl.v.x * cy - pl.v.z * sy2) / 6.0f;
+        if (side > 1.0f) side = 1.0f;
+        if (side < -1.0f) side = -1.0f;
+        pl.lean += (side * 0.10f - pl.lean) * fminf(1.0f, 8.0f * DT);
+        pl.fwdLean += (pl.sprint * 0.16f - pl.aim * 0.05f - pl.fwdLean) * fminf(1.0f, 6.0f * DT);
+        pl.aim += ((aimWant ? 1.0f : 0.0f) - pl.aim) * fminf(1.0f, 12.0f * DT);
+    }
+    if (pl.slideT > 0) pl.slideT -= DT;
 
     if (cool > 0) {
         float before = cool;
@@ -307,17 +351,24 @@ static V3 local(V3 o)                     /* modelo -> mundo */
 static void drawPlayer(void)
 {
     int i, k;
-    float bob = 0.03f * pl.amp * fabsf(sinf(pl.walk));   /* el torso rebota al caminar */
+    float bob = 0.03f * pl.amp * fabsf(sinf(pl.walk));
+    float up = bob - 0.15f * pl.crouch + pl.squash;     /* altura de torso y brazos */
     for (i = 0; i < NTRIS; i++) {
         const Tri *t = &model[i];
         float px[3], py[3], a = 0, sa, ca, l, kn = 0;
         int pz[3], sh;
-        if (t->part == 1) { a = pl.swing;  kn = 0.9f * pl.amp * fmaxf(0.0f, -cosf(pl.walk)); }
-        if (t->part == 2) { a = -pl.swing; kn = 0.9f * pl.amp * fmaxf(0.0f,  cosf(pl.walk)); }
+        if (t->part == 1) {
+            a = pl.swing - 0.45f * pl.crouch;
+            kn = 0.9f * pl.amp * fmaxf(0.0f, -cosf(pl.walk)) + 1.1f * pl.crouch;
+        }
+        if (t->part == 2) {
+            a = -pl.swing - 0.45f * pl.crouch;
+            kn = 0.9f * pl.amp * fmaxf(0.0f, cosf(pl.walk)) + 1.1f * pl.crouch;
+        }
         sa = sinf(a); ca = cosf(a);
         for (k = 0; k < 3; k++) {
             V3 o = { t->p[k][0], t->p[k][1], t->p[k][2] }, v;
-            if (kn > 0 && (t->part == 1 || t->part == 2)) {   /* rodilla: la pantorrilla se dobla */
+            if (kn > 0 && (t->part == 1 || t->part == 2)) {      /* rodilla */
                 float w = (0.60f - o.y) / 0.12f, kk, ks, kc, y, z;
                 if (w > 0) {
                     kk = fminf(w, 1.0f) * kn; ks = sinf(kk); kc = cosf(kk);
@@ -326,18 +377,27 @@ static void drawPlayer(void)
                     o.z = y * ks + z * kc;
                 }
             }
-            if (a != 0) {                 /* piernas giran en la cadera */
+            if (a != 0) {                                       /* cadera */
                 float y = o.y - 0.95f, z = o.z;
                 o.y = 0.95f + y * ca - z * sa;
                 o.z = y * sa + z * ca;
             }
-            if (t->part == 3 && pl.amp > 0) {   /* brazos: balanceo opuesto a la pierna */
-                float aa = (o.x < 0 ? -1.0f : 1.0f) * 0.3f * pl.amp * sinf(pl.walk);
+            if (t->part == 3) {                  /* brazos: balanceo opuesto + postura de apuntar */
+                float aa = (o.x < 0 ? -1.0f : 1.0f) * 0.3f * (1.0f + 0.5f * pl.sprint) * pl.amp * sinf(pl.walk)
+                           - 1.25f * pl.aim;
                 float sa2 = sinf(aa), ca2 = cosf(aa), y = o.y - 1.43f, z = o.z;
                 o.y = 1.43f + y * ca2 - z * sa2;
                 o.z = y * sa2 + z * ca2;
             }
-            if (t->part == 0 || t->part >= 3) o.y += bob;
+            if (t->part == 0 || t->part >= 3) {  /* torso, brazos y arma: inclinacion + altura */
+                float y = o.y - 0.95f, z = o.z, x = o.x;
+                float cf = cosf(pl.fwdLean), sf = sinf(pl.fwdLean);
+                float cl = cosf(pl.lean), sl = sinf(pl.lean);
+                float y1 = y * cf - z * sf;
+                o.x = x * cl + y1 * sl;
+                o.y = 0.95f + y1 * cl - x * sl + up;
+                o.z = y * sf + z * cf;
+            }
             if (t->part >= 3) { o.z -= recoil * 0.12f; o.y += recoil * 0.05f; }
             if (t->part == 5 && cool > 0.25f && cool < 0.55f)
                 o.z -= 0.12f * sinf((cool - 0.25f) / 0.3f * 3.1416f);
@@ -393,11 +453,12 @@ static void input(void)
     static int analog = 0;
     struct padButtonStatus st;
     Player *p = &pl;
-    float mx = 0, mz = 0, up = 0;
+    float mx = 0, mz = 0, up = 0, sprintT = 0, crouchT = 0;
     u16 now, hit;
     int state = padGetState(0, 0);
 
     firing = 0;
+    aimWant = 0;
     if (state != PAD_STATE_STABLE && state != PAD_STATE_FINDCTP1) return;
     if (!analog) {
         padSetMainMode(0, 0, PAD_MMODE_DUALSHOCK, PAD_MMODE_LOCK);
@@ -416,7 +477,7 @@ static void input(void)
     if ((st.mode >> 4) == 7 || (st.mode >> 4) == 5) {
         mx = axis(st.ljoy_h);
         mz = -axis(st.ljoy_v);
-        cyaw   += axis(st.rjoy_h) * 2.5f * DT;   /* orbita tipo GTA SA */
+        cyaw   += axis(st.rjoy_h) * 2.5f * DT;
         cpitch += axis(st.rjoy_v) * 1.5f * DT;
     }
     if (now & PAD_LEFT)  mx = -1;
@@ -425,7 +486,7 @@ static void input(void)
     if (now & PAD_DOWN)  mz = -1;
     if (now & PAD_L1) cyaw -= 2.0f * DT;
     if (now & PAD_R1) cyaw += 2.0f * DT;
-    {   /* en 1a persona se puede mirar casi hacia arriba */
+    {
         float lo = camMode == CAM_1P ? -1.2f : -0.25f;
         if (cpitch < lo) cpitch = lo;
         if (cpitch > 1.35f) cpitch = 1.35f;
@@ -438,16 +499,34 @@ static void input(void)
         fcam.z += (mz * c - mx * s) * v;
         fcam.y += up * 8.0f * DT;
         p->v.x *= 0.8f; p->v.z *= 0.8f;
-    } else {                              /* movimiento relativo a la camara */
-        float s = sinf(cyaw), c = cosf(cyaw);
-        float tx = (mx * c + mz * s) * 5.0f, tz = (mz * c - mx * s) * 5.0f;
-        float k = p->ground ? 0.2f : 0.03f;
-        p->v.x += (tx - p->v.x) * k;
-        p->v.z += (tz - p->v.z) * k;
-        if ((hit & PAD_CROSS) && p->ground) { p->v.y = 7.0f; PLAY(3, sJump); }
-        firing = (now & (PAD_R2 | PAD_SQUARE)) != 0;
-        if (firing && cool <= 0) shoot();
+    } else {
+        float s = sinf(cyaw), c = cosf(cyaw), vmax, tx, tz, k;
+        int moving = (mx != 0 || mz != 0);
+        int sprinting = (now & PAD_L3) && mz > 0.5f && p->ground && !(now & PAD_CIRCLE);
+        int crouching = (now & PAD_CIRCLE) && p->ground;
+
+        if ((hit & PAD_CIRCLE) && p->ground && pl.sprint > 0.6f && pl.slideT <= 0)
+            pl.slideT = 0.7f;             /* correr + circulo = deslizarse */
+        if (pl.slideT > 0) {
+            p->v.x *= 0.985f; p->v.z *= 0.985f;
+            crouchT = 1;
+        } else {
+            vmax = crouching ? 2.2f : sprinting ? 8.0f : 5.0f;
+            tx = (mx * c + mz * s) * vmax;
+            tz = (mz * c - mx * s) * vmax;
+            k = p->ground ? (moving ? 0.2f : 0.4f) : 0.03f;
+            p->v.x += (tx - p->v.x) * k;
+            p->v.z += (tz - p->v.z) * k;
+            if ((hit & PAD_CROSS) && p->ground) { p->v.y = 7.0f; PLAY(3, sJump); }
+            crouchT = crouching ? 1.0f : 0.0f;
+            sprintT = sprinting ? 1.0f : 0.0f;
+            firing = ((now & (PAD_R2 | PAD_SQUARE)) != 0) && !sprinting;
+            aimWant = (((now & PAD_L2) != 0) || firing) && !sprinting;
+            if (firing && cool <= 0) shoot();
+        }
     }
+    pl.sprint += (sprintT - pl.sprint) * fminf(1.0f, 6.0f * DT);
+    pl.crouch += (crouchT - pl.crouch) * fminf(1.0f, 10.0f * DT);
     if (hit & PAD_TRIANGLE) reset();
 }
 
